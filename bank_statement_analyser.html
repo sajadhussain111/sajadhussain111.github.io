@@ -1214,6 +1214,61 @@ function jkRun(lines,hint,headLines){
   if(nU)base.notes.push([false,`${nU} entr${nU>1?'ies':'y'} could not be fitted into the balance order (see the Warnings sheet)`]);
   return base;
 }
+
+// J&K Bank "old" printed layout: dates printed in pieces ("04 - 02 - 2019"), B/F opening row, balance with Cr/Dr glued on, Page Total / Grand Total rows
+async function parseJKO(pdf){
+  const tx=[],info={},skipped=[],pageTotals=[];let text=0,summary=null,ob=0,cur=null;
+  const DTX=/^(\d{2}) - (\d{2}) - (\d{4})/,BAL=/^(\d[\d,]*(?:\.\d+)?)\s*(Cr|Dr)?$/i;
+  for(let p=1;p<=pdf.numPages;p++){
+    $('status').textContent=`Reading page ${p} of ${pdf.numPages}…`;
+    const pg=await pdf.getPage(p),ls=rows((await pg.getTextContent()).items);text+=ls.length;
+    if(p===1){const all=ls.map(l=>l.text).join('\n'),g=re=>((all.match(re)||[])[1]||'').trim();
+      const per=all.match(/PERIOD\s+OF\s+(\d{2}) - (\d{2}) - (\d{4})\s+to\s+(\d{2}) - (\d{2}) - (\d{4})/i);
+      const ti=ls.findIndex(l=>/^TO:/.test(l.text.trim()));
+      Object.assign(info,{holder:ti>=0?ls.slice(ti+1,ti+3).map(l=>l.text.trim()).join(' ').replace(/\s+\./,'.').replace(/\s*\.$/,''):'',
+        account:g(/A\/C\s*NO:\s*(\d{8,})/),ifsc:g(/(JAKA0[A-Z0-9]{6})/),branch:g(/^[^\n]*\n([A-Z][A-Z ,]+KALAKOTE[^\n]*)/m)||'',
+        type:g(/TYPE:\s*([^\n]*?)\s+DATE:/)||'Account',from:per?`${per[1]}/${per[2]}/${per[3]}`:'',to:per?`${per[4]}/${per[5]}/${per[6]}`:''});
+      const ri=g(/Interest Rate\s*:\s*([\d.]+)/);if(ri)info.rate=ri;
+      const bi=ls.findIndex(l=>/IFSC/.test(l.text));if(bi>0)info.branch=ls.slice(Math.max(0,bi-3),bi).map(l=>l.text.trim()).filter(t=>!/JAMMU AND KASHMIR BANK/i.test(t)).join(' ');}
+    let inT=false,pw=0,pd=0,pcount=0;
+    for(const l of ls){
+      const t=l.text.trim();
+      if(/^DATE\s+PARTICULARS/.test(t)){inT=true;continue;}
+      if(!inT||!t||/^-{5,}$/.test(t))continue;
+      const nums=()=>[...t.matchAll(/(\d[\d,]*\.\d+)(Cr|Dr)?/g)];
+      if(/^Page Total/i.test(t)){const n=nums();if(n.length>=2){const T={p,wd:paise(n[0][1]),dep:paise(n[1][1]),okWd:false,okDep:false};T.pw=pw;T.pd=pd;pageTotals.push(T);}break;}
+      if(/^Grand Total/i.test(t)){const n=nums();if(n.length>=3){const b=n[2];summary={debits:paise(n[0][1]),credits:paise(n[1][1]),closing:paise(b[1])*(/dr/i.test(b[2]||'')?-1:1)};}break;}
+      const f=l.i[0];
+      if(f.x<100&&DTX.test(t)){
+        const m=t.match(DTX);cur={date:`${m[1]}/${m[2]}/${m[3]}`,vdate:'',ref:'',wd:0,dep:0,bal:null,nar:'',pwd:0,pdep:0};tx.push(cur);
+        feed(cur,l.i.slice(5));
+      }else if(/^B\/F\b/.test(t)){const b=l.i.find(i=>i.x>440&&BAL.test(i.s));if(b){const m=b.s.match(BAL);ob=paise(m[1].includes('.')?m[1]:m[1]+'.00')*(/dr/i.test(m[2]||'')?-1:1);}}
+      else if(cur&&f.x>=140)feed(cur,l.i);
+      else if(t&&!/^\d{1,4}$/.test(t))skipped.push(`page ${p}: ${t}`);
+    }
+    const mine=tx.filter(x=>x.pg===undefined);mine.forEach(x=>x.pg=p);
+    function feed(c,items){const bits=[];
+      for(const i of items){
+        if(i.x>=315&&/^\d[\d,]*\.\d{2}$/.test(i.s)){const v=paise(i.s);if(i.r<=385)c.pwd=v;else if(i.r<=445)c.pdep=v;else c.bal=v;}
+        else if(i.x>=440&&BAL.test(i.s)){const m=i.s.match(BAL);c.bal=paise(m[1].includes('.')?m[1]:m[1]+'.00')*(/dr/i.test(m[2]||'')?-1:1);}
+        else if(i.x<315)bits.push(i.s);}
+      const s=bits.join(' ');
+      c.nar=c.nar&&/(^|\s)[A-Z]$/.test(c.nar)&&/^[a-z]/.test(s)?c.nar+s:(c.nar+' '+s).trim();}
+  }
+  // direction and amounts from the balance chain; printed amounts must agree
+  let prev=ob,bad=0;const out=[];
+  for(const c of tx){
+    if(c.bal===null){skipped.push(`${c.date} ${c.nar}`);continue;}
+    const d=c.bal-prev;c.wd=d<0?-d:0;c.dep=d>0?d:0;
+    if((c.wd&&c.pwd&&c.wd!==c.pwd)||(c.dep&&c.pdep&&c.dep!==c.pdep)||(!c.pwd&&!c.pdep&&d))bad++;
+    prev=c.bal;c.nar=c.nar.replace(/\s+/g,' ').replace(/\s+D$/,'').replace(/([A-Za-z]+)(\d) (\d{12,})/g,'$1 $2$3').trim();out.push(c);}
+  for(const T of pageTotals){const rows_=out.filter(c=>c.pg===T.p);T.okWd=rows_.reduce((a,c)=>a+c.wd,0)===T.wd;T.okDep=rows_.reduce((a,c)=>a+c.dep,0)===T.dep;}
+  const res=out.map(c=>({date:c.date,vdate:'',ref:'',wd:c.wd,dep:c.dep,bal:c.bal,nar:c.nar}));
+  if(res.length)res.unshift({date:res[0].date,vdate:'',ref:'',wd:0,dep:0,bal:ob,nar:'BALANCE BROUGHT FORWARD'});
+  if(summary)summary.opening=ob;
+  const notes=[];if(bad)notes.push([false,`${bad} row(s) where the printed amount differs from the balance movement`]);
+  return {bank:'J&K Bank',tx:res,info,summary,noSummary:!summary,serials:null,skipped,pageTotals,pageTotalPages:pageTotals.length,text,pages:pdf.numPages,notes,warnings:[]};
+}
 async function parseJKB(pdf){
   const lines=[];let headLines=null,hint=null,geoNew=false,carry=[];
   for(let p=1;p<=pdf.numPages;p++){$('status').textContent=`Reading page ${p} of ${pdf.numPages}…`;
@@ -1257,7 +1312,7 @@ async function parseHDFCorJK(pdf){let R=null;try{R=await parseHDFC(pdf);}catch(e
 async function parseRaw(buf,password){
   const pdf=await pdfjsLib.getDocument({data:buf,password,isEvalSupported:false}).promise;
   const first=rows((await (await pdf.getPage(1)).getTextContent()).items);
-  const R=first.some(l=>/Cheque number from/.test(l.text))&&first.some(l=>/ICIC0\d{6}/.test(l.text))?await parseICICI3(pdf):first.some(l=>/Tran Date.*Withdrawal.*Deposit.*Balance.*Narration/.test(l.text))?await parsePNB(pdf):first.some(l=>/Withdrawal.*Deposit.*Balance.*Narration/.test(l.text))&&first.some(l=>/PUNB0\d{6}/.test(l.text))?await parsePNB2(pdf):first.some(l=>/Date\s+Particulars\s+Chq No\/Ref No\s+Withdrawal\s+Deposit\s+Balance/.test(l.text))&&first.some(l=>/INDB0\d{6}/.test(l.text))?await parseIndus2(pdf):first.some(l=>/IndusInd Bank|INDB0\d{6}/.test(l.text))?await parseIndus(pdf):first.some(l=>/^(Account|Relationship) Summary/.test(l.text))&&first.some(l=>/Clear Balance|Welcome:/.test(l.text))?await parseSBI3(pdf):first.some(l=>/Txn Date.*Value Date.*Description/.test(l.text))&&first.some(l=>/^Statement of .* between \d/.test(l.text))?await parseSBI5(pdf):first.some(l=>/Txn Date.*Value Date.*Description/.test(l.text))?await parseSBI2(pdf):first.some(l=>/^Post Date/.test(l.text))&&first.some(l=>/Value Date/.test(l.text))&&first.some(l=>/STATEMENT OF ACCOUNT/i.test(l.text))?await parseSBI(pdf):first.some(l=>/Tran Date.*Chq No.*Particulars/.test(l.text))?await parseAxis(pdf):first.some(l=>/DATE\s+MODE.*PARTICULARS/.test(l.text))?await parseICICI2(pdf):first.some(l=>/Transaction Remarks/.test(l.text)||/Statement of Transactions in/.test(l.text))?await parseICICI(pdf):first.some(l=>/J&K\s*BANK|JAMMU\s*(?:AND|&)\s*KASHMIR\s+BANK/i.test(l.text))?await parseJKB(pdf):await parseHDFCorJK(pdf);
+  const R=first.some(l=>/Cheque number from/.test(l.text))&&first.some(l=>/ICIC0\d{6}/.test(l.text))?await parseICICI3(pdf):first.some(l=>/Tran Date.*Withdrawal.*Deposit.*Balance.*Narration/.test(l.text))?await parsePNB(pdf):first.some(l=>/Withdrawal.*Deposit.*Balance.*Narration/.test(l.text))&&first.some(l=>/PUNB0\d{6}/.test(l.text))?await parsePNB2(pdf):first.some(l=>/Date\s+Particulars\s+Chq No\/Ref No\s+Withdrawal\s+Deposit\s+Balance/.test(l.text))&&first.some(l=>/INDB0\d{6}/.test(l.text))?await parseIndus2(pdf):first.some(l=>/IndusInd Bank|INDB0\d{6}/.test(l.text))?await parseIndus(pdf):first.some(l=>/^(Account|Relationship) Summary/.test(l.text))&&first.some(l=>/Clear Balance|Welcome:/.test(l.text))?await parseSBI3(pdf):first.some(l=>/Txn Date.*Value Date.*Description/.test(l.text))&&first.some(l=>/^Statement of .* between \d/.test(l.text))?await parseSBI5(pdf):first.some(l=>/Txn Date.*Value Date.*Description/.test(l.text))?await parseSBI2(pdf):first.some(l=>/^Post Date/.test(l.text))&&first.some(l=>/Value Date/.test(l.text))&&first.some(l=>/STATEMENT OF ACCOUNT/i.test(l.text))?await parseSBI(pdf):first.some(l=>/Tran Date.*Chq No.*Particulars/.test(l.text))?await parseAxis(pdf):first.some(l=>/DATE\s+MODE.*PARTICULARS/.test(l.text))?await parseICICI2(pdf):first.some(l=>/Transaction Remarks/.test(l.text)||/Statement of Transactions in/.test(l.text))?await parseICICI(pdf):first.some(l=>/J&K\s*BANK|JAMMU\s*(?:AND|&)\s*KASHMIR\s+BANK/i.test(l.text))?(first.some(l=>/^DATE\s+PARTICULARS\s+CHQ\.NO/.test(l.text.trim()))&&first.some(l=>/^\d{2} - \d{2} - \d{4}\b/.test(l.text.trim())||/^B\/F\b/.test(l.text.trim()))?await parseJKO(pdf):await parseJKB(pdf)):await parseHDFCorJK(pdf);
   return R;
 }
 
@@ -1438,7 +1493,7 @@ function checks(){
   else[['Opening balance',tx[0].bf?undefined:stats(tx).opening,s.opening,inr],['Debit count',tx.filter(t=>t.wd).length,s.dr,String],['Credit count',tx.filter(t=>t.dep).length,s.cr,String],['Total debits',sum(tx,t=>t.wd),s.debits,inr],['Total credits',sum(tx,t=>t.dep),s.credits,inr],['Closing balance',tx[tx.length-1].bal,s.closing,inr]]
     .forEach(([n,a,b,f])=>{if(a!==undefined&&b!==undefined)out.push([a===b,`${n}: ${f(a)} ${a===b?'matches the bank':'but the bank shows '+f(b)}`]);});
   const P=D.pageTotals;if(P.length){const bad=P.filter(x=>!x.okWd||!x.okDep).map(x=>x.p);
-    out.push([!bad.length&&P.length===D.pages,bad.length?`Page totals differ on page ${bad.join(', ')}`:`Page totals agree on ${P.length} of ${D.pages} pages`]);}
+    out.push([!bad.length&&P.length===(D.pageTotalPages||D.pages),bad.length?`Page totals differ on page ${bad.join(', ')}`:`Page totals agree on ${P.length} of ${D.pages} pages`]);}
   return out;
 }
 
